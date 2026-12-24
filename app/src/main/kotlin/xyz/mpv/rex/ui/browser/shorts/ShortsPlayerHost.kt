@@ -158,9 +158,9 @@ fun ShortsPlayerHost(
             runCatching {
                 MPVLib.setPropertyString("loop-file", "inf")
                 MPVLib.setPropertyString("hwdec", "mediacodec-copy")
-                MPVLib.setPropertyString("framedrop", "no")
+                MPVLib.setPropertyString("framedrop", "vo")
                 MPVLib.setPropertyString("vd-lavc-framedrop", "none")
-                MPVLib.setPropertyString("audio-stream-silence", "yes")
+                MPVLib.setPropertyString("audio-stream-silence", "no")
                 MPVLib.setPropertyString("prefetch-playlist", "yes")
                 MPVLib.setPropertyString("demuxer-max-bytes", "67108864")
                 MPVLib.setPropertyString("demuxer-readahead-secs", "20")
