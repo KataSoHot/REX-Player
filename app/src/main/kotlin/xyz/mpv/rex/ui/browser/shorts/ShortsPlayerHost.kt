@@ -6,9 +6,11 @@ import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -43,6 +45,8 @@ fun ShortsPlayerHost(
     val currentOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
     val currentOnPauseUpdate by rememberUpdatedState(onPauseUpdate)
     val currentOnPlaybackEnd by rememberUpdatedState(onPlaybackEnd)
+
+    var isMpvReady by remember { mutableStateOf(false) }
 
     val mpvView = remember {
         val parser = context.resources.getLayout(R.layout.shorts_dummy_layout)
@@ -170,11 +174,13 @@ fun ShortsPlayerHost(
             MPVLib.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             MPVLib.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             MPVLib.addObserver(observer)
+            isMpvReady = true
             currentOnReady(mpvView)
         }
 
         onDispose {
             isDisposed = true
+            isMpvReady = false
             initJob.cancel()
             fileLoadedJob?.cancel()
             fileLoadedJob = null
@@ -190,13 +196,15 @@ fun ShortsPlayerHost(
         }
     }
 
-    AndroidView(
-        factory = {
-            FrameLayout(context).apply {
-                (mpvView.parent as? ViewGroup)?.removeView(mpvView)
-                addView(mpvView)
-            }
-        },
-        modifier = modifier
-    )
+    if (isMpvReady) {
+        AndroidView(
+            factory = {
+                FrameLayout(context).apply {
+                    (mpvView.parent as? ViewGroup)?.removeView(mpvView)
+                    addView(mpvView)
+                }
+            },
+            modifier = modifier
+        )
+    }
 }
