@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -422,6 +423,9 @@ data class ShortsScreen(
                 )
 
                 var lastHandledTab by remember { mutableStateOf(activeTab) }
+                var lastHandledCollection by remember { mutableStateOf(selectedCollection) }
+                var lastHandledUnwatchedOnly by remember { mutableStateOf(unwatchedOnly) }
+                var pendingRestoreTabPage by remember { mutableStateOf(false) }
                 var hasRestoredInitialPage by remember { mutableStateOf(displayedShorts.isNotEmpty()) }
 
                 val lifecycleOwner = LocalLifecycleOwner.current
@@ -429,12 +433,15 @@ data class ShortsScreen(
                 var isLifecycleResumed by remember {
                     mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
                 }
+                val isTopScreen = backstack.lastOrNull() == MainScreen || backstack.lastOrNull() == this@ShortsScreen
 
                 val currentDisplayedShorts by rememberUpdatedState(displayedShorts)
                 val currentAutoSwipe by rememberUpdatedState(autoSwipe)
                 val currentActiveTab by rememberUpdatedState(activeTab)
                 val currentIsManuallyPaused by rememberUpdatedState(isManuallyPaused)
                 val currentSelectedCollection by rememberUpdatedState(selectedCollection)
+                val currentIsTopScreen by rememberUpdatedState(isTopScreen)
+                val currentIsLifecycleResumed by rememberUpdatedState(isLifecycleResumed)
 
                 DisposableEffect(Unit) {
                     onDispose {
@@ -466,6 +473,7 @@ data class ShortsScreen(
                     if (lastHandledTab != activeTab) {
                         zoomState.reset()
                         sessionAllowedPaths = emptySet()
+                        pendingRestoreTabPage = false
                         if (selectedCollection == null) {
                             val targetList = displayedShorts
                             if (targetList.isNotEmpty()) {
@@ -477,7 +485,9 @@ data class ShortsScreen(
                             } else {
                                 playingPageIndex = -1
                                 playerEverReady = false
-                                runCatching { MPVLib.setPropertyBoolean("pause", true) }
+                                if (mpvView != null && !isDisposing) {
+                                    runCatching { MPVLib.setPropertyBoolean("pause", true) }
+                                }
                             }
                         }
                         lastHandledTab = activeTab
@@ -485,18 +495,37 @@ data class ShortsScreen(
                 }
 
                 LaunchedEffect(selectedCollection, unwatchedOnly) {
-                    if (pendingJumpPath != null) return@LaunchedEffect
+                    val collectionChanged = lastHandledCollection != selectedCollection
+                    val unwatchedChanged = lastHandledUnwatchedOnly != unwatchedOnly
+                    if (!collectionChanged && !unwatchedChanged) return@LaunchedEffect
+                    lastHandledCollection = selectedCollection
+                    lastHandledUnwatchedOnly = unwatchedOnly
+
+                    if (pendingJumpPath != null || lastHandledTab != activeTab) {
+                        pendingRestoreTabPage = false
+                        return@LaunchedEffect
+                    }
+
                     zoomState.reset()
                     if (displayedShorts.isNotEmpty()) {
-                        val safePage = pagerState.currentPage.coerceIn(0, (displayedShorts.size - 1).coerceAtLeast(0))
-                        if (safePage != pagerState.currentPage) {
-                            playingPageIndex = -1
-                            pagerState.scrollToPage(safePage)
+                        val targetPage = when {
+                            pendingRestoreTabPage && selectedCollection == null -> {
+                                viewModel.getSavedPageForTab(activeTab)
+                                    .coerceIn(0, displayedShorts.lastIndex)
+                            }
+                            selectedCollection != null || unwatchedChanged -> 0
+                            else -> pagerState.currentPage.coerceIn(0, displayedShorts.lastIndex)
                         }
+                        pendingRestoreTabPage = false
+                        playingPageIndex = -1
+                        pagerState.scrollToPage(targetPage)
                     } else {
+                        pendingRestoreTabPage = false
                         playingPageIndex = -1
                         playerEverReady = false
-                        runCatching { MPVLib.setPropertyBoolean("pause", true) }
+                        if (mpvView != null && !isDisposing) {
+                            runCatching { MPVLib.setPropertyBoolean("pause", true) }
+                        }
                     }
                 }
 
@@ -546,9 +575,9 @@ data class ShortsScreen(
                                 }
                             },
                             onProgressUpdate = { timePos, duration ->
-                                currentDurationSecState.doubleValue = duration.toDouble()
-                                currentPlaybackProgressState.floatValue = if (duration > 0) {
-                                    (timePos / duration.toDouble()).toFloat().coerceIn(0f, 1f)
+                                currentDurationSecState.doubleValue = duration
+                                currentPlaybackProgressState.floatValue = if (duration > 0.0) {
+                                    (timePos / duration).toFloat().coerceIn(0f, 1f)
                                 } else {
                                     0f
                                 }
@@ -570,12 +599,11 @@ data class ShortsScreen(
                         )
                     }
 
-                    val isTopScreen = backstack.lastOrNull() == MainScreen || backstack.lastOrNull() == this@ShortsScreen
-                    LaunchedEffect(isTopScreen) {
-                        if (isDisposing) return@LaunchedEffect
+                    LaunchedEffect(isTopScreen, mpvView) {
+                        if (mpvView == null || isDisposing) return@LaunchedEffect
                         runCatching {
                             if (isTopScreen) {
-                                if (!isManuallyPaused && displayedShorts.isNotEmpty() && pagerState.currentPage < displayedShorts.size) {
+                                if (!isManuallyPaused && isLifecycleResumed && displayedShorts.isNotEmpty() && pagerState.currentPage < displayedShorts.size) {
                                     MPVLib.setPropertyBoolean("pause", false)
                                 }
                             } else {
@@ -586,16 +614,21 @@ data class ShortsScreen(
 
                     DisposableEffect(lifecycleOwner) {
                         val observer = LifecycleEventObserver { _, event ->
-                            if (isDisposing) return@LifecycleEventObserver
                             when (event) {
                                 Lifecycle.Event.ON_PAUSE -> {
                                     isLifecycleResumed = false
-                                    runCatching { MPVLib.setPropertyBoolean("pause", true) }
+                                    if (mpvView != null && !isDisposing) {
+                                        runCatching { MPVLib.setPropertyBoolean("pause", true) }
+                                    }
                                 }
                                 Lifecycle.Event.ON_RESUME -> {
                                     isLifecycleResumed = true
-                                    val isTop = backstack.lastOrNull() == MainScreen || backstack.lastOrNull() == this@ShortsScreen
-                                    if (currentDisplayedShorts.isNotEmpty() && pagerState.currentPage < currentDisplayedShorts.size && !currentIsManuallyPaused && isTop) {
+                                    if (mpvView != null && !isDisposing &&
+                                        currentDisplayedShorts.isNotEmpty() &&
+                                        pagerState.currentPage < currentDisplayedShorts.size &&
+                                        !currentIsManuallyPaused &&
+                                        currentIsTopScreen
+                                    ) {
                                         runCatching { MPVLib.setPropertyBoolean("pause", false) }
                                     }
                                 }
@@ -659,12 +692,13 @@ data class ShortsScreen(
                         if (mpvView != null && !isDisposing) {
                             zoomState.reset()
                             if (currentVideo != null) {
+                                val shouldPlay = currentIsTopScreen && currentIsLifecycleResumed
                                 currentPlaybackProgressState.floatValue = 0f
                                 currentDurationSecState.doubleValue = 0.0
                                 isManuallyPaused = false
-                                currentPlaybackPaused = false
+                                currentPlaybackPaused = !shouldPlay
                                 runCatching { MPVLib.command("loadfile", currentVideo.path) }
-                                runCatching { MPVLib.setPropertyBoolean("pause", false) }
+                                runCatching { MPVLib.setPropertyBoolean("pause", !shouldPlay) }
                                 viewModel.syncPlaybackSpeed()
                                 if (!blockedOnly && selectedCollection == null && hasRestoredInitialPage) {
                                     viewModel.savePageForTab(activeTab, targetPage)
@@ -713,12 +747,12 @@ data class ShortsScreen(
                     } else {
                         ShortsPager(
                             shorts = displayedShorts,
-                            blockedOnly = blockedOnly,
                             pagerState = pagerState,
                             lovedPaths = lovedPaths,
                             favoritePaths = favoritePaths,
                             blockedPaths = blockedPaths,
                             isPlayerReady = playerEverReady,
+                            isMpvInitialized = mpvView != null && !isDisposing,
                             currentSpeed = currentSpeed,
                             playingPageIndex = playingPageIndex,
                             playbackProgressProvider = { currentPlaybackProgressState.floatValue },
@@ -739,10 +773,6 @@ data class ShortsScreen(
                                 unwatchedOnly = next
                                 sessionAllowedPaths = emptySet()
                                 ShortsExtrasStore.saveUnwatchedOnly(context, next)
-                                coroutineScope.launch {
-                                    playingPageIndex = -1
-                                    pagerState.scrollToPage(0)
-                                }
                             },
                             onResetWatchedHistory = {
                                 watchedPaths = emptySet()
@@ -752,13 +782,14 @@ data class ShortsScreen(
                             onUpdateCollections = { updated ->
                                 collections = updated
                                 if (selectedCollection != null && !updated.containsKey(selectedCollection)) {
+                                    pendingRestoreTabPage = true
                                     selectedCollection = null
                                 }
                                 ShortsExtrasStore.saveCollections(context, updated)
                             },
                             onOpenSearch = { showSearchDialog = true },
                             onTogglePause = {
-                                if (!isDisposing) {
+                                if (mpvView != null && !isDisposing) {
                                     val nextPause = !(currentPlaybackPaused || isManuallyPaused)
                                     isManuallyPaused = nextPause
                                     currentPlaybackPaused = nextPause
@@ -769,28 +800,41 @@ data class ShortsScreen(
                                 val listSnapshot = currentDisplayedShorts
                                 val deletedIndex = listSnapshot.indexOfFirst { it.path == videoToDelete.path }
                                 playingPageIndex = -1
-                                runCatching { MPVLib.command("stop") }
-
-                                if (watchedPaths.contains(videoToDelete.path)) {
-                                    val updatedWatched = watchedPaths - videoToDelete.path
-                                    watchedPaths = updatedWatched
-                                    ShortsExtrasStore.saveWatched(context, updatedWatched)
-                                }
-                                sessionAllowedPaths = sessionAllowedPaths - videoToDelete.path
-                                if (collections.values.any { it.contains(videoToDelete.path) }) {
-                                    val updatedCollections = collections.mapValues { (_, items) ->
-                                        items - videoToDelete.path
-                                    }
-                                    collections = updatedCollections
-                                    ShortsExtrasStore.saveCollections(context, updatedCollections)
+                                if (mpvView != null && !isDisposing) {
+                                    runCatching { MPVLib.command("stop") }
                                 }
 
-                                if (deletedIndex == listSnapshot.lastIndex && listSnapshot.size > 1) {
-                                    coroutineScope.launch {
-                                        pagerState.scrollToPage((deletedIndex - 1).coerceAtLeast(0))
+                                viewModel.deleteShort(videoToDelete) { deleted ->
+                                    if (deleted) {
+                                        if (watchedPaths.contains(videoToDelete.path)) {
+                                            val updatedWatched = watchedPaths - videoToDelete.path
+                                            watchedPaths = updatedWatched
+                                            ShortsExtrasStore.saveWatched(context, updatedWatched)
+                                        }
+                                        sessionAllowedPaths = sessionAllowedPaths - videoToDelete.path
+                                        if (collections.values.any { it.contains(videoToDelete.path) }) {
+                                            val updatedCollections = collections.mapValues { (_, items) ->
+                                                items - videoToDelete.path
+                                            }
+                                            collections = updatedCollections
+                                            ShortsExtrasStore.saveCollections(context, updatedCollections)
+                                        }
+                                        if (deletedIndex == listSnapshot.lastIndex && listSnapshot.size > 1) {
+                                            coroutineScope.launch {
+                                                pagerState.scrollToPage((deletedIndex - 1).coerceAtLeast(0))
+                                            }
+                                        }
+                                    } else {
+                                        Toast.makeText(context, "Could not delete video", Toast.LENGTH_SHORT).show()
+                                        if (mpvView != null && !isDisposing &&
+                                            currentDisplayedShorts.getOrNull(pagerState.currentPage)?.path == videoToDelete.path
+                                        ) {
+                                            val shouldPlay = currentIsTopScreen && currentIsLifecycleResumed
+                                            runCatching { MPVLib.command("loadfile", videoToDelete.path) }
+                                            runCatching { MPVLib.setPropertyBoolean("pause", !shouldPlay) }
+                                        }
                                     }
                                 }
-                                viewModel.deleteShort(videoToDelete)
                             },
                             viewModel = viewModel,
                             onBack = {
@@ -843,17 +887,14 @@ data class ShortsScreen(
                                             pagerState.currentPage.coerceIn(0, (displayedShorts.size - 1).coerceAtLeast(0))
                                         )
                                     }
-                                    selectedCollection = null
                                     sessionAllowedPaths = emptySet()
                                     if (newTab != activeTab) {
+                                        pendingRestoreTabPage = false
+                                        selectedCollection = null
                                         viewModel.selectTab(newTab)
                                     } else {
-                                        coroutineScope.launch {
-                                            playingPageIndex = -1
-                                            val savedPage = viewModel.getSavedPageForTab(activeTab)
-                                                .coerceIn(0, (shorts.size - 1).coerceAtLeast(0))
-                                            pagerState.scrollToPage(savedPage)
-                                        }
+                                        pendingRestoreTabPage = true
+                                        selectedCollection = null
                                     }
                                 }
                             },
@@ -865,12 +906,9 @@ data class ShortsScreen(
                                             pagerState.currentPage.coerceIn(0, (displayedShorts.size - 1).coerceAtLeast(0))
                                         )
                                     }
+                                    pendingRestoreTabPage = false
                                     selectedCollection = name
                                     sessionAllowedPaths = emptySet()
-                                    coroutineScope.launch {
-                                        playingPageIndex = -1
-                                        pagerState.scrollToPage(0)
-                                    }
                                 }
                             },
                             modifier = Modifier
@@ -904,6 +942,7 @@ data class ShortsScreen(
                                     if (unwatchedOnly && watchedPaths.contains(picked.path)) {
                                         sessionAllowedPaths = sessionAllowedPaths + picked.path
                                     }
+                                    pendingRestoreTabPage = false
                                     selectedCollection = null
                                     if (activeTab != ShortsTab.FOR_YOU) {
                                         viewModel.selectTab(ShortsTab.FOR_YOU)
@@ -1380,12 +1419,12 @@ private fun FinishedPageItem(
 @Composable
 private fun ShortsPager(
     shorts: List<Video>,
-    blockedOnly: Boolean,
     pagerState: PagerState,
     lovedPaths: Set<String>,
     favoritePaths: Set<String>,
     blockedPaths: Set<String>,
     isPlayerReady: Boolean,
+    isMpvInitialized: Boolean,
     currentSpeed: Double,
     playingPageIndex: Int,
     playbackProgressProvider: () -> Float,
@@ -1429,6 +1468,7 @@ private fun ShortsPager(
                 isSettled = page == pagerState.settledPage,
                 isPlaying = page == playingPageIndex,
                 isPlayerReady = isPlayerReady,
+                isMpvInitialized = isMpvInitialized,
                 isLoved = lovedPaths.contains(video.path),
                 isFavorite = favoritePaths.contains(video.path),
                 isBlocked = blockedPaths.contains(video.path),
@@ -1474,6 +1514,7 @@ private fun ShortPageItem(
     isSettled: Boolean,
     isPlaying: Boolean,
     isPlayerReady: Boolean,
+    isMpvInitialized: Boolean,
     isLoved: Boolean,
     isFavorite: Boolean,
     isBlocked: Boolean,
@@ -1528,6 +1569,7 @@ private fun ShortPageItem(
     val currentIsCurrent by rememberUpdatedState(isCurrent)
     val currentIsSettled by rememberUpdatedState(isSettled)
     val currentIsPlaying by rememberUpdatedState(isPlaying)
+    val currentIsMpvInitialized by rememberUpdatedState(isMpvInitialized)
     val currentIsPaused by rememberUpdatedState(isPaused)
     val currentIsLoved by rememberUpdatedState(isLoved)
     val currentSpeedState by rememberUpdatedState(currentSpeed)
@@ -1546,11 +1588,13 @@ private fun ShortPageItem(
         }
     }
 
-    LaunchedEffect(isPaused, isPlaying) {
+    LaunchedEffect(isPaused, isPlaying, isMpvInitialized) {
         if (isPaused && isPlaying && (isSpeedLockedState || isLongPressSpeedActive)) {
             isSpeedLockedState = false
             isLongPressSpeedActive = false
-            runCatching { MPVLib.setPropertyFloat("speed", currentSpeedState.toFloat()) }
+            if (isMpvInitialized) {
+                runCatching { MPVLib.setPropertyFloat("speed", currentSpeedState.toFloat()) }
+            }
         }
     }
 
@@ -1740,14 +1784,16 @@ private fun ShortPageItem(
                         val screenWidth = size.width.toFloat()
                         val isLeftOrRight = startX < screenWidth * 0.35f || startX > screenWidth * 0.65f
 
-                        if (isLeftOrRight && currentIsCurrent && currentIsPlaying && !currentIsPaused && !zoomState.isZoomed) {
+                        if (isLeftOrRight && currentIsCurrent && currentIsPlaying && currentIsMpvInitialized && !currentIsPaused && !zoomState.isZoomed) {
                             var longPressTriggered = false
                             val job = coroutineScope.launch {
                                 delay(400)
-                                longPressTriggered = true
-                                isLongPressSpeedActive = true
-                                runCatching { MPVLib.setPropertyFloat("speed", holdForMultipleSpeed) }
-                                view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                                if (currentIsMpvInitialized) {
+                                    longPressTriggered = true
+                                    isLongPressSpeedActive = true
+                                    runCatching { MPVLib.setPropertyFloat("speed", holdForMultipleSpeed) }
+                                    view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                                }
                             }
 
                             val pointerId = down.id
@@ -1766,12 +1812,14 @@ private fun ShortPageItem(
                                 job.cancel()
                                 if (longPressTriggered) {
                                     isLongPressSpeedActive = false
-                                    val targetSpeed = if (currentIsSpeedLocked) {
-                                        holdForMultipleSpeed
-                                    } else {
-                                        currentSpeedState.toFloat()
+                                    if (currentIsMpvInitialized) {
+                                        val targetSpeed = if (currentIsSpeedLocked) {
+                                            holdForMultipleSpeed
+                                        } else {
+                                            currentSpeedState.toFloat()
+                                        }
+                                        runCatching { MPVLib.setPropertyFloat("speed", targetSpeed) }
                                     }
-                                    runCatching { MPVLib.setPropertyFloat("speed", targetSpeed) }
                                 }
                             }
                         }
@@ -1784,20 +1832,22 @@ private fun ShortPageItem(
                     onDragStart = { offset ->
                         val screenWidth = size.width.toFloat()
                         val isCenter = offset.x in (screenWidth * 0.35f)..(screenWidth * 0.65f)
-                        if (currentIsSettled && currentIsPlaying && isCenter && !zoomState.isZoomed) {
+                        if (currentIsSettled && currentIsPlaying && currentIsMpvInitialized && isCenter && !zoomState.isZoomed) {
                             isSeeking = true
                             seekProgress = currentProgressProvider()
                         }
                     },
                     onDragEnd = {
                         if (isSeeking) {
-                            val duration = currentDurationProvider().takeIf { it > 0.0 }
-                                ?: runCatching { MPVLib.getPropertyDouble("duration") }.getOrNull()
-                                ?: 0.0
-                            if (duration > 0.0) {
-                                val newPos = seekProgress * duration
-                                runCatching { MPVLib.setPropertyDouble("time-pos", newPos) }
-                                currentOnSeekCommit(seekProgress)
+                            if (currentIsMpvInitialized) {
+                                val duration = currentDurationProvider().takeIf { it > 0.0 }
+                                    ?: runCatching { MPVLib.getPropertyDouble("duration") }.getOrNull()
+                                    ?: 0.0
+                                if (duration > 0.0) {
+                                    val newPos = seekProgress * duration
+                                    runCatching { MPVLib.setPropertyDouble("time-pos", newPos) }
+                                    currentOnSeekCommit(seekProgress)
+                                }
                             }
                             isSeeking = false
                         }
@@ -1939,7 +1989,7 @@ private fun ShortPageItem(
                             awaitPointerEventScope {
                                 while (true) {
                                     val down = awaitFirstDown(requireUnconsumed = true)
-                                    if (!currentIsCurrent || !currentIsPlaying) continue
+                                    if (!currentIsCurrent || !currentIsPlaying || !currentIsMpvInitialized) continue
                                     down.consume()
                                     val width = size.width.toFloat().coerceAtLeast(1f)
                                     isSeeking = true
@@ -1958,12 +2008,14 @@ private fun ShortPageItem(
                                             }
                                         } while (event.changes.any { it.pressed })
 
-                                        val duration = currentDurationProvider().takeIf { it > 0.0 }
-                                            ?: runCatching { MPVLib.getPropertyDouble("duration") }.getOrNull()
-                                            ?: 0.0
-                                        if (duration > 0.0) {
-                                            runCatching { MPVLib.setPropertyDouble("time-pos", seekProgress * duration) }
-                                            currentOnSeekCommit(seekProgress)
+                                        if (currentIsMpvInitialized) {
+                                            val duration = currentDurationProvider().takeIf { it > 0.0 }
+                                                ?: runCatching { MPVLib.getPropertyDouble("duration") }.getOrNull()
+                                                ?: 0.0
+                                            if (duration > 0.0) {
+                                                runCatching { MPVLib.setPropertyDouble("time-pos", seekProgress * duration) }
+                                                currentOnSeekCommit(seekProgress)
+                                            }
                                         }
                                     } finally {
                                         isSeeking = false
@@ -2072,6 +2124,7 @@ private fun ShortPageItem(
             val context = LocalContext.current
             MoreActionsSheet(
                 onDismiss = { showMore = false },
+                isMpvInitialized = isMpvInitialized,
                 isAutoSwipeEnabled = isAutoSwipeEnabled,
                 onToggleAutoSwipe = { viewModel.toggleAutoSwipe() },
                 isUnwatchedOnly = unwatchedOnly,
@@ -2081,11 +2134,13 @@ private fun ShortPageItem(
                 isSpeedLocked = isSpeedLockedState,
                 onToggleSpeedLock = { locked ->
                     isSpeedLockedState = locked
-                    runCatching {
-                        if (locked) {
-                            MPVLib.setPropertyFloat("speed", holdForMultipleSpeed)
-                        } else {
-                            MPVLib.setPropertyFloat("speed", currentSpeedState.toFloat())
+                    if (isMpvInitialized) {
+                        runCatching {
+                            if (locked) {
+                                MPVLib.setPropertyFloat("speed", holdForMultipleSpeed)
+                            } else {
+                                MPVLib.setPropertyFloat("speed", currentSpeedState.toFloat())
+                            }
                         }
                     }
                 },
@@ -2198,6 +2253,7 @@ private fun ConfettiBurst(trigger: Long, center: Offset) {
 @Composable
 private fun MoreActionsSheet(
     onDismiss: () -> Unit,
+    isMpvInitialized: Boolean,
     isAutoSwipeEnabled: Boolean,
     onToggleAutoSwipe: () -> Unit,
     isUnwatchedOnly: Boolean,
@@ -2354,7 +2410,7 @@ private fun MoreActionsSheet(
                             else -> 1.5f
                         }
                         playerPreferences.holdForMultipleSpeed.set(nextSpeed)
-                        if (isSpeedLocked) {
+                        if (isSpeedLocked && isMpvInitialized) {
                             runCatching { MPVLib.setPropertyFloat("speed", nextSpeed) }
                         }
                     },
