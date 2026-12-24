@@ -5,8 +5,10 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
@@ -15,8 +17,9 @@ import `is`.xyz.mpv.MPVNode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import xyz.mpv.rex.R
 import xyz.mpv.rex.ui.player.MPVLifecycleLock
@@ -29,48 +32,63 @@ fun ShortsPlayerHost(
     onReady: (MPVView) -> Unit,
     onPlayerReadyChange: (Boolean) -> Unit,
     onProgressUpdate: (timePos: Double, duration: Long) -> Unit = { _, _ -> },
-    onPauseUpdate: (Boolean) -> Unit = {},
-    onPlaybackEnd: () -> Unit = {}
+    onPauseUpdate: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
+    val currentOnReady by rememberUpdatedState(onReady)
+    val currentOnPlayerReadyChange by rememberUpdatedState(onPlayerReadyChange)
+    val currentOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
+    val currentOnPauseUpdate by rememberUpdatedState(onPauseUpdate)
+
     val mpvView = remember {
         val parser = context.resources.getLayout(R.layout.shorts_dummy_layout)
-        var type: Int
-        while (parser.next().also { type = it } != XmlPullParser.START_TAG && type != XmlPullParser.END_DOCUMENT) {
-        }
-        val attrs = Xml.asAttributeSet(parser)
+        try {
+            var type: Int
+            while (parser.next().also { type = it } != XmlPullParser.START_TAG &&
+                type != XmlPullParser.END_DOCUMENT
+            ) {
+                // Advance to root tag
+            }
+            val attrs = Xml.asAttributeSet(parser)
 
-        MPVView(context, attrs).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            MPVView(context, attrs).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            }
+        } finally {
+            parser.close()
         }
     }
 
     DisposableEffect(Unit) {
         var fileLoadedJob: Job? = null
+        var isInitialized = false
+
         val observer = object : MPVLib.EventObserver {
             private var lastTimePos = 0.0
             private var lastDuration = 0L
 
             override fun event(eventId: Int, data: MPVNode) {
-                when (eventId) {
-                    MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
-                        fileLoadedJob?.cancel()
-                        fileLoadedJob = null
-                        onPlayerReadyChange(false)
-                        lastTimePos = 0.0
-                        lastDuration = 0L
-                        onProgressUpdate(0.0, 0L)
-                    }
-                    MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
-                        fileLoadedJob?.cancel()
-                        fileLoadedJob = coroutineScope.launch {
-                            delay(150)
-                            onPlayerReadyChange(true)
+                coroutineScope.launch(Dispatchers.Main.immediate) {
+                    when (eventId) {
+                        MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
+                            fileLoadedJob?.cancel()
+                            fileLoadedJob = null
+                            currentOnPlayerReadyChange(false)
+                            lastTimePos = 0.0
+                            lastDuration = 0L
+                            currentOnProgressUpdate(0.0, 0L)
+                        }
+                        MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+                            fileLoadedJob?.cancel()
+                            fileLoadedJob = coroutineScope.launch {
+                                delay(150)
+                                currentOnPlayerReadyChange(true)
+                            }
                         }
                     }
                 }
@@ -80,18 +98,17 @@ fun ShortsPlayerHost(
 
             override fun eventProperty(property: String, value: Long) {
                 if (property == "duration") {
-                    lastDuration = value
-                    onProgressUpdate(lastTimePos, lastDuration)
+                    coroutineScope.launch(Dispatchers.Main.immediate) {
+                        lastDuration = value
+                        currentOnProgressUpdate(lastTimePos, lastDuration)
+                    }
                 }
             }
 
             override fun eventProperty(property: String, value: Boolean) {
-                when (property) {
-                    "pause" -> onPauseUpdate(value)
-                    "eof-reached" -> {
-                        if (value) {
-                            onPlaybackEnd()
-                        }
+                if (property == "pause") {
+                    coroutineScope.launch(Dispatchers.Main.immediate) {
+                        currentOnPauseUpdate(value)
                     }
                 }
             }
@@ -100,49 +117,62 @@ fun ShortsPlayerHost(
 
             override fun eventProperty(property: String, value: Double) {
                 if (property == "time-pos") {
-                    lastTimePos = value
-                    onProgressUpdate(lastTimePos, lastDuration)
+                    coroutineScope.launch(Dispatchers.Main.immediate) {
+                        lastTimePos = value
+                        currentOnProgressUpdate(lastTimePos, lastDuration)
+                    }
                 }
             }
 
             override fun eventProperty(property: String, value: MPVNode) {}
         }
 
-        if (MPVLifecycleLock.isTearingDown.value) {
-            runBlocking(Dispatchers.IO) {
-                MPVLifecycleLock.awaitTeardown()
+        val initJob = coroutineScope.launch {
+            withContext(Dispatchers.IO) {
+                if (MPVLifecycleLock.isTearingDown.value) {
+                    MPVLifecycleLock.awaitTeardown()
+                }
+                MpvConfigSync.prepare(context)
             }
-        }
-        MpvConfigSync.prepare(context)
 
-        mpvView.initialize(context.filesDir.path, context.cacheDir.path)
-        runCatching {
-            MPVLib.setPropertyString("loop-file", "inf")
-            MPVLib.setPropertyString("hwdec", "mediacodec-copy")
-            MPVLib.setPropertyString("framedrop", "no")
-            MPVLib.setPropertyString("vd-lavc-framedrop", "none")
-            MPVLib.setPropertyString("audio-stream-silence", "yes")
-            MPVLib.setPropertyString("prefetch-playlist", "yes")
-            MPVLib.setPropertyString("demuxer-max-bytes", "67108864")
-            MPVLib.setPropertyString("demuxer-readahead-secs", "20")
-            MPVLib.setPropertyString("cache-pause", "no")
-            MPVLib.setPropertyString("cache-pause-initial", "no")
-            MPVLib.setPropertyString("hr-seek", "yes")
+            if (!isActive) return@launch
+
+            mpvView.initialize(context.filesDir.path, context.cacheDir.path)
+            isInitialized = true
+
+            runCatching {
+                MPVLib.setPropertyString("loop-file", "inf")
+                MPVLib.setPropertyString("hwdec", "mediacodec-copy")
+                MPVLib.setPropertyString("framedrop", "no")
+                MPVLib.setPropertyString("vd-lavc-framedrop", "none")
+                MPVLib.setPropertyString("audio-stream-silence", "yes")
+                MPVLib.setPropertyString("prefetch-playlist", "yes")
+                MPVLib.setPropertyString("demuxer-max-bytes", "67108864")
+                MPVLib.setPropertyString("demuxer-readahead-secs", "20")
+                MPVLib.setPropertyString("cache-pause", "no")
+                MPVLib.setPropertyString("cache-pause-initial", "no")
+                MPVLib.setPropertyString("hr-seek", "yes")
+            }
+
+            MPVLib.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+            MPVLib.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+            MPVLib.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+            MPVLib.addObserver(observer)
+            currentOnReady(mpvView)
         }
-        MPVLib.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-        MPVLib.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
-        MPVLib.addObserver(observer)
-        onReady(mpvView)
 
         onDispose {
+            initJob.cancel()
             fileLoadedJob?.cancel()
             fileLoadedJob = null
-            MPVLib.removeObserver(observer)
-            MPVLifecycleLock.onTeardownStart()
-            try {
-                mpvView.destroy()
-            } finally {
-                MPVLifecycleLock.onTeardownComplete()
+            if (isInitialized) {
+                MPVLib.removeObserver(observer)
+                MPVLifecycleLock.onTeardownStart()
+                try {
+                    mpvView.destroy()
+                } finally {
+                    MPVLifecycleLock.onTeardownComplete()
+                }
             }
         }
     }
