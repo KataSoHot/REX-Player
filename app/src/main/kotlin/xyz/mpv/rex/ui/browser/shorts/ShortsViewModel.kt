@@ -4,12 +4,28 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.util.LruCache
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import `is`.xyz.mpv.MPVLib
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.koin.core.component.KoinComponent
+import org.koin.core.component.inject
 import xyz.mpv.rex.database.dao.ShortsMediaDao
 import xyz.mpv.rex.database.entities.ShortsMediaEntity
 import xyz.mpv.rex.database.repository.VideoMetadataCacheRepository
@@ -17,21 +33,7 @@ import xyz.mpv.rex.domain.media.model.Video
 import xyz.mpv.rex.preferences.BrowserPreferences
 import xyz.mpv.rex.utils.media.MediaFormatter
 import xyz.mpv.rex.utils.media.ShortsDiscoveryOps
-import `is`.xyz.mpv.MPVLib
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.Dispatchers
-import org.koin.core.component.KoinComponent
-import org.koin.core.component.inject
+import java.security.SecureRandom
 import kotlin.random.Random
 
 enum class ShortsTab {
@@ -164,7 +166,7 @@ class ShortsViewModel(
                     }
                 }
 
-                val random = Random(System.nanoTime())
+                val random = Random(SecureRandom().nextLong())
                 val shuffled = received.shuffled(random)
                 val ordered = if (requestedInitial != null) {
                     listOf(requestedInitial!!) + shuffled
@@ -182,7 +184,7 @@ class ShortsViewModel(
     }
 
     /** Blocked-only feed; inherently a full scan, so it stays a single pass. */
-    private suspend fun loadBlockedShorts(): List<Video> {
+    private suspend fun loadBlockedShorts(): List<Video> = withContext(Dispatchers.IO) {
         val blockedInDb = shortsMediaDao.getAllShortsMedia().filter { it.isBlocked }
         val configuredFoldersSet = browserPreferences.shortsSourceFolders.get()
         val flatFolders = xyz.mpv.rex.utils.storage.CoreMediaScanner.getFlatMediaFolders(getApplication())
@@ -203,7 +205,7 @@ class ShortsViewModel(
             if (file.exists()) Triple(file, video.uri, video.displayName) else null
         }
         val metadataMap = metadataCache.getOrExtractMetadataBatch(fileTriples)
-        return blockedVideos.map { video ->
+        blockedVideos.map { video ->
             val metadata = metadataMap[video.path]
             if (metadata != null) {
                 video.copy(
@@ -261,11 +263,11 @@ class ShortsViewModel(
     }
 
     fun syncPlaybackSpeed() {
-        MPVLib.setPropertyDouble("speed", _currentSpeed.value)
+        runCatching { MPVLib.setPropertyDouble("speed", _currentSpeed.value) }
     }
 
     fun setPlaybackSpeed(speed: Double) {
-        MPVLib.setPropertyDouble("speed", speed)
+        runCatching { MPVLib.setPropertyDouble("speed", speed) }
         _currentSpeed.value = speed
     }
 
@@ -310,30 +312,36 @@ class ShortsViewModel(
         }
     }
 
-    fun deleteShort(video: Video) {
+    fun deleteShort(video: Video, onResult: (Boolean) -> Unit = {}) {
         viewModelScope.launch {
-            val currentList = _shorts.value
-            val updatedList = currentList.filter { it.path != video.path }
-            _shorts.value = updatedList
-            _totalShortsCount.value = updatedList.size
-            if (currentLoadedBlockedOnly == false) {
-                sessionAllShorts = updatedList
-            }
-            thumbnailCache.remove(video.path)
-            if (_favoritePaths.value.contains(video.path)) {
-                val updatedFavs = _favoritePaths.value - video.path
-                _favoritePaths.value = updatedFavs
-                favoritesPrefs.edit().putStringSet(KEY_FAVORITE_PATHS, HashSet(updatedFavs)).apply()
-            }
-            shortsMediaDao.deleteByPath(video.path)
-
-            withContext(NonCancellable + Dispatchers.IO) {
-                delay(1000)
+            val deleted = withContext(NonCancellable + Dispatchers.IO) {
+                delay(300)
+                val app = getApplication<Application>()
                 val file = java.io.File(video.path)
-                if (file.exists()) {
-                    file.delete()
+                val deletedViaFile = runCatching { file.exists() && file.delete() }.getOrDefault(false)
+                runCatching { app.contentResolver.delete(video.uri, null, null) }
+                if (deletedViaFile) {
+                    runCatching { MediaScannerConnection.scanFile(app, arrayOf(video.path), null, null) }
                 }
+                !file.exists()
             }
+
+            if (deleted) {
+                val updatedList = _shorts.value.filter { it.path != video.path }
+                _shorts.value = updatedList
+                _totalShortsCount.value = updatedList.size
+                if (currentLoadedBlockedOnly == false) {
+                    sessionAllShorts = updatedList
+                }
+                thumbnailCache.remove(video.path)
+                if (_favoritePaths.value.contains(video.path)) {
+                    val updatedFavs = _favoritePaths.value - video.path
+                    _favoritePaths.value = updatedFavs
+                    favoritesPrefs.edit().putStringSet(KEY_FAVORITE_PATHS, HashSet(updatedFavs)).apply()
+                }
+                shortsMediaDao.deleteByPath(video.path)
+            }
+            onResult(deleted)
         }
     }
 
