@@ -31,7 +31,7 @@ fun ShortsPlayerHost(
     modifier: Modifier = Modifier,
     onReady: (MPVView) -> Unit,
     onPlayerReadyChange: (Boolean) -> Unit,
-    onProgressUpdate: (timePos: Double, duration: Long) -> Unit = { _, _ -> },
+    onProgressUpdate: (timePos: Double, duration: Double) -> Unit = { _, _ -> },
     onPauseUpdate: (Boolean) -> Unit = {},
     onPlaybackEnd: () -> Unit = {}
 ) {
@@ -69,27 +69,31 @@ fun ShortsPlayerHost(
     DisposableEffect(Unit) {
         var fileLoadedJob: Job? = null
         var isInitialized = false
+        var isDisposed = false
 
         val observer = object : MPVLib.EventObserver {
             private var lastTimePos = 0.0
-            private var lastDuration = 0L
+            private var lastDuration = 0.0
 
             override fun event(eventId: Int, data: MPVNode) {
                 coroutineScope.launch(Dispatchers.Main.immediate) {
+                    if (isDisposed) return@launch
                     when (eventId) {
                         MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
                             fileLoadedJob?.cancel()
                             fileLoadedJob = null
                             currentOnPlayerReadyChange(false)
                             lastTimePos = 0.0
-                            lastDuration = 0L
-                            currentOnProgressUpdate(0.0, 0L)
+                            lastDuration = 0.0
+                            currentOnProgressUpdate(0.0, 0.0)
                         }
                         MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                             fileLoadedJob?.cancel()
                             fileLoadedJob = coroutineScope.launch {
                                 delay(150)
-                                currentOnPlayerReadyChange(true)
+                                if (!isDisposed) {
+                                    currentOnPlayerReadyChange(true)
+                                }
                             }
                         }
                     }
@@ -98,17 +102,11 @@ fun ShortsPlayerHost(
 
             override fun eventProperty(property: String) {}
 
-            override fun eventProperty(property: String, value: Long) {
-                if (property == "duration") {
-                    coroutineScope.launch(Dispatchers.Main.immediate) {
-                        lastDuration = value
-                        currentOnProgressUpdate(lastTimePos, lastDuration)
-                    }
-                }
-            }
+            override fun eventProperty(property: String, value: Long) {}
 
             override fun eventProperty(property: String, value: Boolean) {
                 coroutineScope.launch(Dispatchers.Main.immediate) {
+                    if (isDisposed) return@launch
                     when (property) {
                         "pause" -> currentOnPauseUpdate(value)
                         "eof-reached" -> if (value) currentOnPlaybackEnd()
@@ -119,10 +117,20 @@ fun ShortsPlayerHost(
             override fun eventProperty(property: String, value: String) {}
 
             override fun eventProperty(property: String, value: Double) {
-                if (property == "time-pos") {
-                    coroutineScope.launch(Dispatchers.Main.immediate) {
-                        lastTimePos = value
-                        currentOnProgressUpdate(lastTimePos, lastDuration)
+                when (property) {
+                    "time-pos" -> {
+                        coroutineScope.launch(Dispatchers.Main.immediate) {
+                            if (isDisposed) return@launch
+                            lastTimePos = value
+                            currentOnProgressUpdate(lastTimePos, lastDuration)
+                        }
+                    }
+                    "duration" -> {
+                        coroutineScope.launch(Dispatchers.Main.immediate) {
+                            if (isDisposed) return@launch
+                            lastDuration = value
+                            currentOnProgressUpdate(lastTimePos, lastDuration)
+                        }
                     }
                 }
             }
@@ -138,7 +146,7 @@ fun ShortsPlayerHost(
                 MpvConfigSync.prepare(context)
             }
 
-            if (!isActive) return@launch
+            if (!isActive || isDisposed) return@launch
 
             mpvView.initialize(context.filesDir.path, context.cacheDir.path)
             isInitialized = true
@@ -158,7 +166,7 @@ fun ShortsPlayerHost(
             }
 
             MPVLib.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
-            MPVLib.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
+            MPVLib.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             MPVLib.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             MPVLib.addObserver(observer)
@@ -166,6 +174,7 @@ fun ShortsPlayerHost(
         }
 
         onDispose {
+            isDisposed = true
             initJob.cancel()
             fileLoadedJob?.cancel()
             fileLoadedJob = null
