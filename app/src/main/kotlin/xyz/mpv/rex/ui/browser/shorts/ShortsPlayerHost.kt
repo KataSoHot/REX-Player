@@ -32,7 +32,8 @@ fun ShortsPlayerHost(
     onReady: (MPVView) -> Unit,
     onPlayerReadyChange: (Boolean) -> Unit,
     onProgressUpdate: (timePos: Double, duration: Long) -> Unit = { _, _ -> },
-    onPauseUpdate: (Boolean) -> Unit = {}
+    onPauseUpdate: (Boolean) -> Unit = {},
+    onPlaybackEnd: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
@@ -41,6 +42,7 @@ fun ShortsPlayerHost(
     val currentOnPlayerReadyChange by rememberUpdatedState(onPlayerReadyChange)
     val currentOnProgressUpdate by rememberUpdatedState(onProgressUpdate)
     val currentOnPauseUpdate by rememberUpdatedState(onPauseUpdate)
+    val currentOnPlaybackEnd by rememberUpdatedState(onPlaybackEnd)
 
     val mpvView = remember {
         val parser = context.resources.getLayout(R.layout.shorts_dummy_layout)
@@ -106,9 +108,10 @@ fun ShortsPlayerHost(
             }
 
             override fun eventProperty(property: String, value: Boolean) {
-                if (property == "pause") {
-                    coroutineScope.launch(Dispatchers.Main.immediate) {
-                        currentOnPauseUpdate(value)
+                coroutineScope.launch(Dispatchers.Main.immediate) {
+                    when (property) {
+                        "pause" -> currentOnPauseUpdate(value)
+                        "eof-reached" -> if (value) currentOnPlaybackEnd()
                     }
                 }
             }
@@ -157,6 +160,7 @@ fun ShortsPlayerHost(
             MPVLib.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_INT64)
             MPVLib.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+            MPVLib.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             MPVLib.addObserver(observer)
             currentOnReady(mpvView)
         }
